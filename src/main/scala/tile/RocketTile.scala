@@ -282,6 +282,15 @@ class RocketTileModuleImp(outer: RocketTile) extends BaseTileModuleImp(outer)
   require(h == o, s"port list size was $h, outer counted $o")
   // TODO figure out how to move the below into their respective mix-ins
   dcacheArb.io.requestor <> dcachePorts.toSeq
+  if (outer.rocketParams.core.useNACC) {
+    require(outer.rocketParams.dcache.get.nMSHRs == 0, "Rocket NACC requires the blocking DCache")
+    require(!outer.rocketParams.core.useVector, "Rocket NACC does not support the vector TLB port")
+    val ptwPort = dcachePorts.indexWhere(_ eq ptw.io.mem)
+    require(ptwPort >= 0, "Rocket NACC requires the PTW memory port")
+    // HellaCacheArbiter gives the lowest-numbered valid requester priority.
+    val higherPriority = dcachePorts.take(ptwPort).map(_.req.valid).foldLeft(false.B)(_ || _)
+    outer.dcache.module.io.naccPTW.get := ptw.io.mem.req.valid && !higherPriority
+  }
   ptw.io.requestor <> ptwPorts.toSeq
 }
 

@@ -270,6 +270,8 @@ class DCacheModule(outer: DCache) extends HellaCacheModule(outer) {
   tlb.io.kill := io.cpu.s2_kill || s2_tlb_req_valid && io.tlb_port.s2_kill
   tlb.io.req.valid := s1_tlb_req_valid || s1_valid && !io.cpu.s1_kill && s1_cmd_uses_tlb
   tlb.io.req.bits := s1_tlb_req
+  tlb.io.naccPTW.foreach(_ := RegEnable(io.naccPTW.get && !io.tlb_port.req.fire,
+    false.B, s0_clk_en || io.tlb_port.req.valid))
   when (!tlb.io.req.ready && !tlb.io.ptw.resp.valid && !io.cpu.req.bits.phys) { io.cpu.req.ready := false.B }
   when (!s1_tlb_req_valid && s1_valid && s1_cmd_uses_tlb && tlb.io.resp.miss) { s1_nack := true.B }
 
@@ -286,6 +288,7 @@ class DCacheModule(outer: DCache) extends HellaCacheModule(outer) {
   when (s1_tlb_req_valid && s1_valid && !(s1_req.phys && s1_req.no_xcpt)) { s1_nack := true.B }
 
   pma_checker.io <> DontCare
+  pma_checker.io.naccPTW.foreach(_ := true.B)
   pma_checker.io.req.bits.passthrough := true.B
   pma_checker.io.req.bits.vaddr := s1_req.addr
   pma_checker.io.req.bits.size := s1_req.size
@@ -626,6 +629,15 @@ class DCacheModule(outer: DCache) extends HellaCacheModule(outer) {
 
   // Set pending bits for outstanding TileLink transaction
   val a_sel = UIntToOH(a_source, maxUncachedInFlight+mmioOffset) >> mmioOffset
+  if (coreParams.hasNACC) {
+    // Older store-buffer drains and probe replies are independent transactions.
+    // These signals are exclusively caused by the current stage-two request.
+    when (s2_valid && io.cpu.s2_xcpt.asUInt.orR) {
+      assert(!tl_out_a.valid, "Faulting request must not issue TileLink A")
+      assert(!s2_store_valid && !s2_valid_hit && !s2_valid_cached_miss &&
+        !s2_valid_uncached_pending, "Faulting request must not commit cache effects")
+    }
+  }
   when (tl_out_a.fire) {
     when (s2_uncached) {
       (a_sel.asBools zip (uncachedInFlight zip uncachedReqs)) foreach { case (s, (f, r)) =>
@@ -927,7 +939,9 @@ class DCacheModule(outer: DCache) extends HellaCacheModule(outer) {
   io.cpu.ordered := !(s1_valid && !s1_isSlavePortAccess || s2_valid && !s2_isSlavePortAccess || cached_grant_wait || uncachedInFlight.asUInt.orR)
   io.cpu.store_pending := (cached_grant_wait && isWrite(s2_req.cmd)) || uncachedInFlight.asUInt.orR
 
-  val s1_xcpt_valid = tlb.io.req.valid && !s1_isSlavePortAccess && !s1_nack
+  // NACC physical CPU requests cannot opt out of permission faults.
+  val s1_xcpt_valid = tlb.io.req.valid &&
+    (coreParams.hasNACC.B || !s1_isSlavePortAccess) && !s1_nack
   io.cpu.s2_xcpt := Mux(RegNext(s1_xcpt_valid), s2_tlb_xcpt, 0.U.asTypeOf(s2_tlb_xcpt))
 
   if (usingDataScratchpad) {

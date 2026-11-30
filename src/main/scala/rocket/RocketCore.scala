@@ -21,6 +21,7 @@ case class RocketCoreParams(
   useUser: Boolean = false,
   useSupervisor: Boolean = false,
   useHypervisor: Boolean = false,
+  useNACC: Boolean = false,
   useDebug: Boolean = true,
   useAtomics: Boolean = true,
   useAtomicsOnlyForIO: Boolean = false,
@@ -60,6 +61,8 @@ case class RocketCoreParams(
   vector: Option[RocketCoreVectorParams] = None,
   enableTraceCoreIngress: Boolean = false
 ) extends CoreParams {
+  require(!useNACC || !useHypervisor, "NACC and Hypervisor are mutually exclusive")
+  override def hasNACC = useNACC
   val lgPauseCycles = 5
   val haveFSDirty = false
   val pmpGranularity: Int = if (useHypervisor) 4096 else 4
@@ -95,7 +98,7 @@ trait HasRocketCoreParameters extends HasCoreParameters {
   require(!rocketParams.haveFSDirty, "rocket doesn't support setting fs dirty from outside, please disable haveFSDirty")
 }
 
-class RocketCustomCSRs(implicit p: Parameters) extends CustomCSRs with HasRocketCoreParameters {
+class RocketCustomCSRs(implicit p: Parameters) extends NACCCustomCSRs with HasRocketCoreParameters {
   override def bpmCSR = {
     rocketParams.branchPredictionModeCSR.option(CustomCSR(bpmCSRId, BigInt(1), Some(BigInt(0))))
   }
@@ -932,6 +935,11 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   io.ptw.hgatp := csr.io.hgatp
   io.ptw.vsatp := csr.io.vsatp
   (io.ptw.customCSRs.csrs zip csr.io.customCSRs).map { case (lhs, rhs) => lhs <> rhs }
+  if (coreParams.hasNACC) {
+    val idx = io.ptw.customCSRs.naccBitmapSummaryCSR
+    require(idx >= 0, "Rocket NACC requires the PTW summary CSR")
+    csr.io.customCSRs(idx).sdata := io.ptw.customCSRs.csrs(idx).sdata
+  }
   io.ptw.status := csr.io.status
   io.ptw.hstatus := csr.io.hstatus
   io.ptw.gstatus := csr.io.gstatus
@@ -1094,6 +1102,12 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   io.imem.sfence.bits.asid := wb_reg_rs2
   io.imem.sfence.bits.hv := wb_reg_hfence_v
   io.imem.sfence.bits.hg := wb_reg_hfence_g
+  if (coreParams.hasNACC) {
+    // CSRFile already includes current A in bit 3, before the WB mode update.
+    when (csr.io.trace(0).valid) {
+      assert(csr.io.trace(0).priv(3) === csr.io.naccA)
+    }
+  }
   io.ptw.sfence := io.imem.sfence
 
   ibuf.io.inst(0).ready := !ctrl_stalld
@@ -1172,6 +1186,10 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
   io.dmem.req.bits.no_resp := !isRead(ex_ctrl.mem_cmd) || (!ex_ctrl.fp && ex_waddr === 0.U)
   io.dmem.req.bits.no_alloc := DontCare
   io.dmem.req.bits.no_xcpt := DontCare
+  if (coreParams.hasNACC) {
+    io.dmem.req.bits.no_xcpt := false.B
+    io.dmem.req.bits.no_alloc := false.B
+  }
   io.dmem.req.bits.data := DontCare
   io.dmem.req.bits.mask := DontCare
 

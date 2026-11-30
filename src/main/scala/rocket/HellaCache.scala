@@ -234,6 +234,9 @@ class HellaCacheBundle(implicit p: Parameters) extends CoreBundle()(p) {
   val ptw = new TLBPTWIO()
   val errors = new DCacheErrors
   val tlb_port = new DCacheTLBPort
+  // The tile-level sideband avoids changing BOOM's HellaCache request interface.
+  private val rocketNACC = coreParams.hasNACC && coreParams.isInstanceOf[RocketCoreParams]
+  val naccPTW = Option.when(rocketNACC)(Input(Bool()))
 }
 
 class HellaCacheModule(outer: HellaCache) extends LazyModuleImp(outer)

@@ -70,3 +70,36 @@ class CustomCSRs(implicit p: Parameters) extends CoreBundle {
   protected def getOrElse[T](csr: Option[CustomCSR], f: CustomCSRIO => T, alt: T): T =
     csr.map(c => getByIdOrElse(c.id, f, alt)).getOrElse(alt)
 }
+
+// Rocket NACC CSR storage and accessors. BOOM retains its existing declarations.
+class NACCCustomCSRs(implicit p: Parameters) extends CustomCSRs {
+  import freechips.rocketchip.rocket.{NACCCSRs, NACCStatus}
+
+  private def naccDecls: Seq[CustomCSR] = if (coreParams.hasNACC) {
+    require(xLen == 64, "NACC requires RV64")
+    val full = (BigInt(1) << xLen) - 1
+    val page = full & ~BigInt(4095)
+    Seq(CustomCSR(NACCCSRs.asstatus, NACCStatus.StoredMask, Some(BigInt(0)))) ++
+      Seq(NACCCSRs.astvec, NACCCSRs.asepc, NACCCSRs.ascause, NACCCSRs.astval,
+        NACCCSRs.asscratch, NACCCSRs.asip, NACCCSRs.asie, NACCCSRs.aedeleg,
+        NACCCSRs.aideleg).map(CustomCSR(_, full, Some(BigInt(0)))) ++
+      Seq(NACCCSRs.sagent, NACCCSRs.eagent, NACCCSRs.bitmapStorageBase,
+        NACCCSRs.bitmapTargetStart, NACCCSRs.bitmapTargetEnd).map(CustomCSR(_, page, Some(BigInt(0)))) ++
+      Seq(CustomCSR(NACCCSRs.asgrantbase, full, Some(BigInt(0))),
+        CustomCSR(NACCCSRs.asgrantend, full, Some(BigInt(0))),
+        CustomCSR(NACCCSRs.asgrantcfg, NACCCSRs.grantConfigMask, Some(BigInt(0))),
+        CustomCSR(NACCCSRs.bitmapSummary, BigInt(0), Some(BigInt(0))))
+  } else Nil
+
+  override def decls = super.decls ++ naccDecls
+  override def asStatusValue = getByIdOrElse(NACCCSRs.asstatus, _.value, 0.U(xLen.W))
+  override def asEpcValue = getByIdOrElse(NACCCSRs.asepc, _.value, 0.U(xLen.W))
+  override def naccSagentValue = getByIdOrElse(NACCCSRs.sagent, _.value, 0.U(xLen.W))
+  override def naccEagentValue = getByIdOrElse(NACCCSRs.eagent, _.value, 0.U(xLen.W))
+  override def naccBitmapStorageBaseValue = getByIdOrElse(NACCCSRs.bitmapStorageBase, _.value, 0.U(xLen.W))
+  override def naccBitmapTargetStartValue = getByIdOrElse(NACCCSRs.bitmapTargetStart, _.value, 0.U(xLen.W))
+  override def naccBitmapTargetEndValue = getByIdOrElse(NACCCSRs.bitmapTargetEnd, _.value, 0.U(xLen.W))
+  override def asGrantBaseValue = getByIdOrElse(NACCCSRs.asgrantbase, _.value, 0.U(xLen.W))
+  override def asGrantEndValue = getByIdOrElse(NACCCSRs.asgrantend, _.value, 0.U(xLen.W))
+  override def asGrantConfigValue = getByIdOrElse(NACCCSRs.asgrantcfg, _.value, 0.U(xLen.W))
+}
