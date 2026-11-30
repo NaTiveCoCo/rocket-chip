@@ -280,6 +280,28 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
   val gated_clock =
     if (!usingVM || !tileParams.dcache.get.clockGate) clock
     else ClockGate(clock, clock_en, "ptw_clock_gate")
+  // Keep command state on the ungated clock: layout writes must clear it even
+  // while the walker is idle. Banked storage limits the write decode to 64 bits.
+  val naccSum2m = coreParams.hasNACC.option(RegInit(VecInit(Seq.fill(32)(0.U(64.W)))))
+  val naccSum1g = if (coreParams.hasNACC) {
+    require(xLen == 64 && pgLevels == 3, "NACC summaries require RV64 Sv39")
+    val words = naccSum2m.get
+    val command = io.dpath.customCSRs.naccBitmapSummaryCommand
+    val op = command(63, 62)
+    val write = io.dpath.customCSRs.naccBitmapSummaryWrite
+    for (word <- 0 until 32) {
+      when (io.dpath.customCSRs.naccBitmapLayoutWrite || (write && op === 0.U)) {
+        words(word) := 0.U
+      }.elsewhen (write && !command(61, 11).orR && command(10, 6) === word.U) {
+        val mask = UIntToOH(command(5, 0), 64)
+        when (op === 1.U) { words(word) := words(word) | mask }
+        when (op === 2.U) { words(word) := words(word) & ~mask }
+      }
+    }
+    // Derive both levels from the same bits; there is no stale summary cycle.
+    VecInit((0 until 4).map(g => words.slice(g * 8, g * 8 + 8).map(_.andR).reduce(_ && _))).asUInt
+  } else 0.U(4.W)
+
   withClock (gated_clock) { // entering gated-clock domain
 
   val invalidated = Reg(Bool())
@@ -404,9 +426,15 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
   } else {
     false.B
   }
+  // Reuse homogeneity checks on the arriving leaf to avoid a fragment-state bubble.
+  val homogeneousPPN = if (coreParams.hasNACC) Mux(pte_mem_resp_valid, pte.ppn, r_pte.ppn) else r_pte.ppn
+  val naccSummaryLeaf = WireDefault(false.B)
+  val naccSummaryByLevel = Wire(Vec(pgLevels, Bool()))
+  val naccSummaryFragment = WireDefault(false.B)
+  val naccStorageSuperpage = WireDefault(false.B)
   val naccBitmapLookupRequired = if (coreParams.hasNACC) {
     finalPhysicalResultValid && count === (pgLevels-1).U &&
-      inNACCBitmapTargetRange(pte.ppn << pgIdxBits)
+      inNACCBitmapTargetRange(pte.ppn << pgIdxBits) && !naccSummaryLeaf
   } else {
     false.B
   }
@@ -419,7 +447,7 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     val superpageEnd = superpageStart + superpageSize
     val targetStart = io.dpath.customCSRs.naccBitmapTargetStartValue.padTo(addressWidth)
     val targetEnd = io.dpath.customCSRs.naccBitmapTargetEndValue.padTo(addressWidth)
-    finalPhysicalResultValid && count =/= (pgLevels-1).U && targetStart < targetEnd &&
+    finalPhysicalResultValid && !naccSummaryLeaf && count =/= (pgLevels-1).U && targetStart < targetEnd &&
       superpageStart < targetEnd && superpageEnd > targetStart
   } else {
     false.B
@@ -484,8 +512,8 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
   io.dpath.perf.l2miss := false.B
   io.dpath.perf.l2hit := false.B
   // l2tlb
-  val (l2_hit, l2_error, l2_pte, l2_naccBitmapTag, l2_tlb_ram) = if (coreParams.nL2TLBEntries == 0) {
-    (false.B, false.B, WireDefault(0.U.asTypeOf(new PTE)), Option.empty[UInt], None)
+  val (l2_hit, l2_error, l2_pte, l2_naccBitmapTag, l2_fragmented, l2_tlb_ram) = if (coreParams.nL2TLBEntries == 0) {
+    (false.B, false.B, WireDefault(0.U.asTypeOf(new PTE)), Option.empty[UInt], false.B, None)
   } else {
     val code = new ParityCode
     require(isPow2(coreParams.nL2TLBEntries))
@@ -506,6 +534,7 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
 
     val g = Reg(Vec(coreParams.nL2TLBWays, UInt(nL2TLBSets.W)))
     val valid = RegInit(VecInit(Seq.fill(coreParams.nL2TLBWays)(0.U(nL2TLBSets.W))))
+    val frag = RegInit(VecInit(Seq.fill(coreParams.nL2TLBWays)(0.U(nL2TLBSets.W))))
     // use r_req to construct tag
     val (r_tag, r_idx) = Split(Cat(r_req.vstage1, r_req.addr(maxSVAddrBits-pgIdxBits-1, 0)), idxBits)
     /** the valid vec for the selected set(including n ways) */
@@ -518,8 +547,8 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     // refill with r_pte(leaf pte)
     when (l2_refill && !invalidated && !io.dpath.sfence.valid && !naccBitmapFatal.getOrElse(false.B)) {
       if (coreParams.hasNACC) {
-        assert(count === (pgLevels-1).U && !resp_fragmented_superpage,
-          "NACC L2 TLB must only refill original 4 KiB translations")
+        assert(count === (pgLevels-1).U,
+          "NACC L2 TLB must only refill 4 KiB translations")
       }
       val entry = Wire(new L2TLBEntry(nL2TLBSets))
       entry.ppn := r_pte.ppn
@@ -541,6 +570,7 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
       for (way <- 0 until coreParams.nL2TLBWays) {
         when (wmask(way)) {
           valid(way) := valid(way) | mask
+          frag(way) := Mux(resp_fragmented_superpage, frag(way) | mask, frag(way) & ~mask)
           g(way) := Mux(r_pte.g, g(way) | mask, g(way) & ~mask)
         }
       }
@@ -550,9 +580,10 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
       val hg = usingHypervisor.B && io.dpath.sfence.bits.hg
       for (way <- 0 until coreParams.nL2TLBWays) {
         valid(way) :=
-          Mux(!hg && io.dpath.sfence.bits.rs1, valid(way) & ~UIntToOH(io.dpath.sfence.bits.addr(idxBits+pgIdxBits-1, pgIdxBits)),
+          Mux(!hg && io.dpath.sfence.bits.rs1, valid(way) & ~UIntToOH(io.dpath.sfence.bits.addr(idxBits+pgIdxBits-1, pgIdxBits)) & ~frag(way),
           Mux(!hg && io.dpath.sfence.bits.rs2, valid(way) & g(way),
           0.U))
+        when (hg || (!io.dpath.sfence.bits.rs1 && !io.dpath.sfence.bits.rs2)) { frag(way) := 0.U }
       }
     }
 
@@ -566,6 +597,7 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     val s1_rdata = ram.read(arb.io.out.bits.bits.addr(idxBits-1, 0), s0_valid)
     val s2_rdata = s1_rdata.map(s1_rdway => code.decode(RegEnable(s1_rdway, s1_valid)))
     val s2_valid_vec = RegEnable(r_valid_vec, s1_valid)
+    val s2_frag_vec = RegEnable(VecInit(frag.map(_(r_idx))), s1_valid)
     val s2_g_vec = RegEnable(VecInit(g.map(_(r_idx))), s1_valid)
     val s2_error = (0 until coreParams.nL2TLBWays).map(way => s2_valid_vec(way) && s2_rdata(way).error).orR
     when (s2_valid && s2_error) { valid.foreach { _ := 0.U }}
@@ -601,7 +633,7 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
 
     val s2_naccBitmapTag = if (coreParams.hasNACC) Some(Mux1H(s2_hit_vec, s2_entry_vec.map(_.naccBitmapTag.get))) else None
 
-    (s2_hit, s2_error, s2_pte, s2_naccBitmapTag, Some(ram))
+    (s2_hit, s2_error, s2_pte, s2_naccBitmapTag, Mux1H(s2_hit_vec, s2_frag_vec), Some(ram))
   }
 
   // if SFENCE occurs during walk, don't refill PTE cache or L2 TLB until next walk
@@ -665,6 +697,44 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     !naccBitmapPageCountRoundOverflow && !naccBitmapEndOverflow && !naccBitmapAddressOverflow &&
     naccBitmapAddressInDerivedRange && naccBitmapAddressFitsPAddr &&
     naccBitmapConfigWithinPhysicalLimit && naccBitmapAddressWithinPhysicalLimit
+  // Summary promises are relative to targetStart, never to a truncated PA.
+  // A superpage must be wholly covered and outside both protected regions.
+  def naccSummaryHit(ppn: UInt, level: Int): Bool = if (coreParams.hasNACC) {
+    val width = naccBitmapPhysicalCompareWidth
+    val start = (ppn << pgIdxBits).padTo(width)
+    val end = start + (BigInt(1) << (pgIdxBits + (pgLevels - 1 - level) * pgLevelBits)).U(width.W)
+    val offset = start - naccBitmapTargetStartWide.padTo(width)
+    val idx2m = offset >> 21
+    val idx1g = offset >> 30
+    val outsideAgent = naccBitmapAgentStartWide >= naccBitmapAgentEndWide ||
+      end <= naccBitmapAgentStartWide || start >= naccBitmapAgentEndWide
+    val outsideStorage = end <= naccBitmapStorageBaseWide || start >= naccBitmapEndWithCarry
+    val covered = start >= naccBitmapTargetStartWide && end <= naccBitmapTargetEndWide
+    val selected = if (level == 0) {
+      !naccBitmapTargetStartWide(29, 0).orR && idx1g < 4.U && naccSum1g(idx1g(1, 0))
+    } else {
+      !naccBitmapTargetStartWide(20, 0).orR && idx2m < 2048.U &&
+        naccSum2m.get(idx2m(10, 6))(idx2m(5, 0))
+    }
+    !r_req.naccBitmapOnly.get && !r_req.naccRootValidationOnly.get &&
+      !r_req.vstage1 && !r_req.stage2 && naccBitmapTargetRangeOrdered &&
+      naccBitmapConfigWithinPhysicalLimit && !naccBitmapEndOverflow &&
+      covered && outsideAgent && outsideStorage && selected
+  } else false.B
+  naccSummaryLeaf := finalPhysicalResultValid && naccSummaryByLevel(count)
+  naccSummaryByLevel := VecInit((0 until pgLevels).map(i => naccSummaryHit(homogeneousPPN, i)))
+  naccSummaryFragment := naccSummaryHit(makeFragmentedSuperpagePPN(r_pte.ppn)(count), pgLevels - 1)
+
+  // Even outside the target, a superpage may straddle bitmap backing memory.
+  // Keep those mappings at 4 KiB while L1 enforces the live byte-span guard.
+  val naccStorageOverlapByLevel = VecInit((0 until pgLevels).map { i =>
+    val start = (homogeneousPPN << pgIdxBits).padTo(naccBitmapPhysicalCompareWidth)
+    val end = start + (BigInt(1) << (pgIdxBits + (pgLevels - 1 - i) * pgLevelBits)).U(naccBitmapPhysicalCompareWidth.W)
+    coreParams.hasNACC.B && naccBitmapTargetRangeOrdered &&
+      start < naccBitmapEndWithCarry && end > naccBitmapStorageBaseWide
+  })
+  naccStorageSuperpage := finalPhysicalResultValid && count =/= (pgLevels - 1).U && naccStorageOverlapByLevel(count)
+
   val naccBitmapAddress = naccBitmapAddressWithCarry(xLen-1, 0)
   val naccBitmapBitOffset = Cat(naccBitmapPageIndex(1, 0), 0.U(1.W))
 
@@ -708,15 +778,15 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
       require(TLBPageLookup.homogeneous(edge.manager.managers, pgSize), s"All memory regions must be $pgSize-byte aligned")
       true.B
     } else {
-      TLBPageLookup(edge.manager.managers, xLen, p(CacheBlockBytes), pgSize, xLen/8)(r_pte.ppn << pgIdxBits).homogeneous
+      TLBPageLookup(edge.manager.managers, xLen, p(CacheBlockBytes), pgSize, xLen/8)(homogeneousPPN << pgIdxBits).homogeneous
     }
   }
   val pmaHomogeneous = pmaPgLevelHomogeneous(count)
-  val pmpHomogeneous = new PMPHomogeneityChecker(io.dpath.pmp).apply(r_pte.ppn << pgIdxBits, count)
+  val pmpHomogeneous = new PMPHomogeneityChecker(io.dpath.pmp).apply(homogeneousPPN << pgIdxBits, count)
   val naccPgLevelHomogeneous = (0 until pgLevels).map { i =>
     val addressWidth = xLen + 1
     val pageSize = BigInt(1) << (pgIdxBits + ((pgLevels - 1 - i) * pgLevelBits))
-    val pageStart = (r_pte.ppn << pgIdxBits).padTo(addressWidth)
+    val pageStart = (homogeneousPPN << pgIdxBits).padTo(addressWidth)
     val pageEnd = pageStart + pageSize.U(addressWidth.W)
     val regionStart = io.dpath.customCSRs.naccSagentValue.padTo(addressWidth)
     val regionEnd = io.dpath.customCSRs.naccEagentValue.padTo(addressWidth)
@@ -728,13 +798,13 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     (0 until pgLevels).map { i =>
       val addressWidth = xLen + 1
       val pageSize = BigInt(1) << (pgIdxBits + ((pgLevels - 1 - i) * pgLevelBits))
-      val pageStart = (r_pte.ppn << pgIdxBits).padTo(addressWidth)
+      val pageStart = (homogeneousPPN << pgIdxBits).padTo(addressWidth)
       val pageEnd = pageStart + pageSize.U(addressWidth.W)
       val targetStart = io.dpath.customCSRs.naccBitmapTargetStartValue.padTo(addressWidth)
       val targetEnd = io.dpath.customCSRs.naccBitmapTargetEndValue.padTo(addressWidth)
       val outsideTargetRange = targetStart >= targetEnd || pageEnd <= targetStart || pageStart >= targetEnd
       // Even a fully covered superpage may contain different raw tags.
-      (i == pgLevels-1).B || outsideTargetRange
+      (i == pgLevels-1).B || ((outsideTargetRange || naccSummaryByLevel(i)) && !naccStorageOverlapByLevel(i))
     }
   } else {
     Seq.fill(pgLevels)(true.B)
@@ -802,6 +872,14 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
         io.dpath.ptbr.mode(io.dpath.ptbr.mode.getWidth - 1)
     }
     io.requestor(i).naccRootTag.foreach(_ := naccRootTagCache.get)
+  }
+
+  if (coreParams.hasNACC) {
+    val idx = io.dpath.customCSRs.naccBitmapSummaryCSR
+    require(idx >= 0)
+    io.dpath.customCSRs.csrs(idx).sdata := naccSum1g.padTo(xLen)
+    io.dpath.customCSRs.csrs(idx).set := false.B
+    io.dpath.customCSRs.csrs(idx).stall := false.B
   }
 
   // control state machine
@@ -908,10 +986,13 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
         resp_fragmented_superpage := true.B
         if (coreParams.hasNACC) {
           val subpagePPN = makeFragmentedSuperpagePPN(r_pte.ppn)(count)
-          when (inNACCBitmapTargetRange(subpagePPN << pgIdxBits)) {
-            r_naccBitmapPPN.get := subpagePPN
+          r_naccBitmapPPN.get := subpagePPN
+          when (inNACCBitmapTargetRange(subpagePPN << pgIdxBits) && !naccSummaryFragment) {
             next_state := s_nacc_bitmap_req
             resp_valid(r_req_dest) := false.B
+          }.otherwise {
+            l2_refill := !r_req.need_gpa && !r_req.vstage1 && !r_req.stage2 &&
+              !r_req.naccBitmapOnly.get && !naccBitmapFatal.get
           }
         }
       }
@@ -973,6 +1054,8 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     next_state := s_ready
     resp_valid(r_req_dest) := true.B
     count := (pgLevels-1).U
+    resp_fragmented_superpage := l2_fragmented
+    r_naccBitmapPPN.foreach(_ := l2_pte.ppn)
     for (dst <- r_naccBitmapTag; src <- l2_naccBitmapTag) {
       dst := src
     }
@@ -1016,7 +1099,8 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
         when (naccBitmapLookupRequired) {
           r_naccBitmapPPN.foreach(_ := pte.ppn(ppnBits-1, 0))
           next_state := s_nacc_bitmap_req
-        }.elsewhen (naccTargetSuperpage || (success && pageGranularityPMPs.B &&
+        }.elsewhen (naccTargetSuperpage || naccStorageSuperpage || (success && pageGranularityPMPs.B &&
+          !(naccSummaryLeaf && homogeneous) &&
           !(count === (pgLevels-1).U && (!do_both_stages || aux_count === (pgLevels-1).U)))) {
           next_state := s_fragment_superpage
         }.otherwise {
@@ -1043,9 +1127,9 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
       naccRootTagCachePPN.foreach(_ := r_naccBitmapPPN.get)
       naccRootTagCache.foreach(_ := shiftedTag(NACCBitmapTag.Width-1, 0))
     }
-    // Fragmented leaves have no parent-size metadata in L2; keep them in L1.
-    l2_refill := !r_req.naccBitmapOnly.getOrElse(false.B) && !resp_fragmented_superpage &&
-      !naccBitmapFatal.getOrElse(false.B)
+    // The sidecar frag bit preserves selective-fence semantics on L2 hits.
+    l2_refill := !r_req.naccBitmapOnly.getOrElse(false.B) && count === (pgLevels-1).U &&
+      !r_req.need_gpa && !r_req.vstage1 && !r_req.stage2 && !naccBitmapFatal.getOrElse(false.B)
     next_state := s_ready
     resp_valid(r_req_dest) := true.B
   }

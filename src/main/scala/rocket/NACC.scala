@@ -51,6 +51,7 @@ object NACCCSRs {
   val bitmapStorageBase = 0x7d2
   val bitmapTargetStart = 0x7d3
   val bitmapTargetEnd   = 0x7d4
+  val bitmapSummary     = 0x7d5
 
   /** CSRs protected by the AS/M-only access gate. */
   val aTrapCSRs = Seq(astvec, asepc, ascause, astval, asscratch, asip, asie) ++ grantCSRs

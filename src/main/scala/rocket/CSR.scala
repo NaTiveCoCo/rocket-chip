@@ -264,7 +264,6 @@ class CSRFileIO(hasBeu: Boolean)(implicit p: Parameters) extends CoreBundle
   val rw = new Bundle {
     val addr = Input(UInt(CSR.ADDRSZ.W))
     val cmd = Input(Bits(CSR.SZ.W))
-    val inst = coreParams.hasNACC.option(Input(UInt(iLen.W)))
     val rdata = Output(Bits(xLen.W))
     val wdata = Input(Bits(xLen.W))
   }
@@ -814,7 +813,8 @@ class CSRFile(
     val read = io.rw.cmd =/= CSR.N && io.rw.addr === csr.id.U
     csr_io.ren := read
     when (read && csr_io.stall) { io.rw_stall := true.B }
-    read_mapping += csr.id -> reg
+    // Summary state lives in PTW. Read it directly, without a delayed mirror.
+    read_mapping += csr.id -> (if (coreParams.hasNACC && csr.id == NACCCSRs.bitmapSummary) csr_io.sdata else reg)
     reg
   }
   val reg_custom = customCSRs.zip(io.customCSRs).map(t => generateCustomCSR(t._1, t._2))
@@ -972,12 +972,12 @@ class CSRFile(
     usingHypervisor.option(      HFENCE_VVMA-> List(N,N,N,N,N,N,Y,N,N)) ++
     usingHypervisor.option(      HFENCE_GVMA-> List(N,N,N,N,N,N,N,Y,N)) ++
     (if (usingHypervisor)        hlsv.map(_->  List(N,N,N,N,N,N,N,N,Y)) else Seq())
+  val insn = ECALL.value.U | (io.rw.addr << 20)
   val decoded_system_insn = {
-    val insn = io.rw.inst.getOrElse(ECALL.value.U | (io.rw.addr << 20))
     DecodeLogic(insn, decode_table(0)._2.map(x=>X), decode_table).map(system_insn && _.asBool)
   }
   val insn_call :: insn_break :: insn_ret :: insn_cease :: insn_wfi :: _ :: _ :: _ :: _ :: Nil = decoded_system_insn
-  val insn_asret = system_insn && io.rw.inst.map(_ === ASRET.value.U).getOrElse(false.B)
+  val insn_asret = coreParams.hasNACC.B && system_insn && insn === ASRET.value.U
 
   for (io_dec <- io.decode) {
     val addr = io_dec.inst(31, 20)
