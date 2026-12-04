@@ -627,12 +627,12 @@ class CSRFile(
     (((nmi.rnmi && reg_rnmie) << CSR.rnmiIntCause) |
     io.interrupts.buserror.map(_ << CSR.rnmiBEUCause).getOrElse(0.U),
     !io.interrupts.debug && nmi.rnmi && reg_rnmie)).getOrElse(0.U, false.B)
-  val nacc_mideleg = Mux(reg_nacc_a, naccAIDeleg, read_mideleg)
+  val nacc_mideleg = if (coreParams.hasNACC) Mux(reg_nacc_a, naccAIDeleg, read_mideleg) else read_mideleg
   val m_interrupts = Mux(nmie && (reg_mstatus.prv <= PRV.S.U || reg_mstatus.mie), ~(~pending_interrupts | nacc_mideleg), 0.U)
-  val s_interrupts = Mux(!reg_nacc_a && nmie && (reg_mstatus.v || reg_mstatus.prv < PRV.S.U || (reg_mstatus.prv === PRV.S.U && reg_mstatus.sie)), pending_interrupts & read_mideleg & ~read_hideleg, 0.U)
-  val as_interrupts = Mux(reg_nacc_a && nmie &&
+  val s_interrupts = Mux((!coreParams.hasNACC.B || !reg_nacc_a) && nmie && (reg_mstatus.v || reg_mstatus.prv < PRV.S.U || (reg_mstatus.prv === PRV.S.U && reg_mstatus.sie)), pending_interrupts & read_mideleg & ~read_hideleg, 0.U)
+  val as_interrupts = if (coreParams.hasNACC) Mux(reg_nacc_a && nmie &&
     (reg_mstatus.prv < PRV.S.U || (reg_mstatus.prv === PRV.S.U && naccASIE)),
-    read_mip & naccAIDeleg & naccASIESources, 0.U)
+    read_mip & naccAIDeleg & naccASIESources, 0.U) else 0.U
   val vs_interrupts = Mux(nmie && (reg_mstatus.v && (reg_mstatus.prv < PRV.S.U || reg_mstatus.prv === PRV.S.U && reg_vsstatus.sie)), pending_interrupts & read_hideleg, 0.U)
   val (anyInterrupt, whichInterrupt) = chooseInterrupt(Seq(vs_interrupts, s_interrupts, as_interrupts, m_interrupts, nmi_interrupts, d_interrupts))
   val interruptMSB = BigInt(1) << (xLen-1)
@@ -829,7 +829,7 @@ class CSRFile(
 
   // NACC A-mode 特权级模型。字段布局与掩码定义见 NACC.scala。hidden `A` 在前面
   // 单独声明，不属于这里生成的任何 CSR storage。
-  val asStatus = if (coreParams.hasNACC) {
+  val asStatus = if (coreParams.hasAnyNACCBitmap) {
     existingCustomCSRValue(NACCCSRs.asstatus)
   } else {
     0.U(xLen.W)
@@ -853,7 +853,8 @@ class CSRFile(
   naccASIESources := asIEStorage & read_aideleg
   naccASIE := asStatus(NACCStatus.ASIE)
 
-  if (coreParams.hasNACC) {
+  if (coreParams.hasAnyNACCBitmap) {
+    require(!(coreParams.hasNACC && coreParams.hasNACC1b), "hasNACC and hasNACC1b are mutually exclusive")
     require(xLen > NACCStatus.InternalDataA, "NACC requires an XLEN wide enough for internal A-world signals")
     require(!usingHypervisor, "NACC and the hypervisor extension are mutually exclusive")
   }
@@ -1083,7 +1084,7 @@ class CSRFile(
   val delegateA = coreParams.hasNACC.B && reg_nacc_a && !naccASEcall &&
     Mux(cause(xLen-1), read_aideleg(cause_deleg_lsbs), read_aedeleg(cause_deleg_lsbs))
   val delegate = usingSupervisor.B && reg_mstatus.prv <= PRV.S.U &&
-    (naccASEcall || (!reg_nacc_a && Mux(cause(xLen-1), read_mideleg(cause_deleg_lsbs), read_medeleg(cause_deleg_lsbs))))
+    (naccASEcall || ((!coreParams.hasNACC.B || !reg_nacc_a) && Mux(cause(xLen-1), read_mideleg(cause_deleg_lsbs), read_medeleg(cause_deleg_lsbs))))
   val delegateVS = reg_mstatus.v && delegate && Mux(cause(xLen-1), read_hideleg(cause_deleg_lsbs), read_hedeleg(cause_deleg_lsbs))
   def mtvecBaseAlign = 2
   def mtvecInterruptAlign = {
@@ -1232,7 +1233,7 @@ class CSRFile(
       reg_mstatus.mpp := trimPrivilege(reg_mstatus.prv)
       reg_mstatus.mie := false.B
       new_prv := PRV.M.U
-      if (coreParams.hasNACC) {
+      if (coreParams.hasAnyNACCBitmap) {
         // trap 进 M：MPA 记录来源 world；A-side EPC/cause/tval 保持不变。
         asStatus := Mux(reg_nacc_a,
           asStatus | (BigInt(1) << NACCStatus.MPA).U(xLen.W),
@@ -1322,7 +1323,7 @@ class CSRFile(
       ret_prv := reg_mstatus.mpp
       reg_mstatus.v := usingHypervisor.B && reg_mstatus.mpv && reg_mstatus.mpp <= PRV.S.U
       io.evec := readEPC(reg_mepc)
-      if (coreParams.hasNACC) {
+      if (coreParams.hasAnyNACCBitmap) {
         reg_nacc_a := asStatus(NACCStatus.MPA) && reg_mstatus.mpp =/= PRV.M.U
         asStatus := asStatus & ~(BigInt(1) << NACCStatus.MPA).U(xLen.W)
       }
@@ -1343,7 +1344,7 @@ class CSRFile(
     io.wen := false.B
     io.wdata := wdata
     // hidden `A` 只通过内部 bundle 送往 TLB/PTW；软件 read_mapping 不含这些位。
-    if (coreParams.hasNACC && decl.id == NACCCSRs.asstatus) {
+    if (coreParams.hasAnyNACCBitmap && decl.id == NACCCSRs.asstatus) {
       val dataA = Mux(reg_mstatus.prv === PRV.M.U && reg_mstatus.mprv && reg_mstatus.mpp =/= PRV.M.U,
         asStatus(NACCStatus.MPA), reg_nacc_a)
       io.value := reg |

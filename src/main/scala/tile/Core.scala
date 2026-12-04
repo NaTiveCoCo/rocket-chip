@@ -59,6 +59,11 @@ trait CoreParams {
   def customIsaExt: Option[String] = None
   def customCSRs(implicit p: Parameters): CustomCSRs = new CustomCSRs
   def hasNACC: Boolean = false
+  // Minimal 1-bit hardware physical-page bitmap + M-mode MPA/hidden-A world bit
+  // (M-Bitmap baseline: no AS/AU CSRs, no ASRET, no ROOT_L0, no I/O Grant).
+  def hasNACC1b: Boolean = false
+  def hasAnyNACCBitmap: Boolean = hasNACC || hasNACC1b
+  def naccBitmapTagWidth: Int = if (hasNACC) freechips.rocketchip.rocket.NACCBitmapTag.Width else 1
 
   def hasSupervisorMode: Boolean = useSupervisor || useVM
   def instBytes: Int = instBits / 8

@@ -145,7 +145,7 @@ class TLBEntryData(implicit p: Parameters) extends CoreBundle()(p) {
   /** cacheable */
   val c = Bool()
   val inNACCAgentRegion = coreParams.hasNACC.option(Bool())
-  val naccBitmapTag = coreParams.hasNACC.option(UInt(NACCBitmapTag.Width.W))
+  val naccBitmapTag = coreParams.hasAnyNACCBitmap.option(UInt(coreParams.naccBitmapTagWidth.W))
   /** fragmented_superpage support */
   val fragmented_superpage = Bool()
 }
@@ -160,7 +160,7 @@ class TLBEntry(val nSectors: Int, val superpage: Boolean, val superpageOnly: Boo
   val tag_vpn = UInt(vpnBits.W)
   /** tag in vitualization mode */
   val tag_v = Bool()
-  val naccA = coreParams.hasNACC.option(Bool())
+  val naccA = coreParams.hasAnyNACCBitmap.option(Bool())
   def matchesA(a: Bool): Bool = naccA.map(_ === a).getOrElse(true.B)
   /** entry data */
   val data = Vec(nSectors, UInt(new TLBEntryData().getWidth.W))
@@ -325,7 +325,7 @@ case class TLBConfig(
   */
 class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(p) {
   override def desiredName = if (instruction) "ITLB" else "DTLB"
-  require(!coreParams.hasNACC || !usingHypervisor, "NACC does not support hypervisor translation")
+  require(!coreParams.hasAnyNACCBitmap || !usingHypervisor, "NACC does not support hypervisor translation")
   val io = IO(new Bundle {
     /** request from Core */
     val req = Flipped(Decoupled(new TLBReq(lgMaxSize)))
@@ -338,7 +338,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
     /** suppress a TLB refill, one cycle after a miss */
     val kill = Input(Bool())
     // Set only by the trusted cache arbiter, never inferred from passthrough.
-    val naccPTW = (coreParams.hasNACC && !instruction).option(Input(Bool()))
+    val naccPTW = (coreParams.hasAnyNACCBitmap && !instruction).option(Input(Bool()))
   })
   io.ptw.customCSRs := DontCare
 
@@ -363,7 +363,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
   val state = RegInit(s_ready)
   // use vpn as refill_tag
   val r_refill_tag = Reg(UInt(vpnBits.W))
-  val r_refill_a = coreParams.hasNACC.option(Reg(Bool()))
+  val r_refill_a = coreParams.hasAnyNACCBitmap.option(Reg(Bool()))
   val r_superpage_repl_addr = Reg(UInt(log2Ceil(superpage_entries.size).W))
   val r_sectored_repl_addr = Reg(UInt(log2Ceil(sectored_entries.head.size).W))
   val r_sectored_hit = Reg(Valid(UInt(log2Ceil(sectored_entries.head.size).W)))
@@ -375,14 +375,14 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
   val r_gpa = Reg(UInt(vaddrBits.W))
   val r_gpa_vpn = Reg(UInt(vpnBits.W))
   val r_gpa_is_pte = Reg(Bool())
-  val r_naccPendingRequestActualSU = coreParams.hasNACC.option(Reg(Bool()))
-  val r_naccBitmapOnly = coreParams.hasNACC.option(RegInit(false.B))
-  val r_naccBitmapPPN = coreParams.hasNACC.option(Reg(UInt(ppnBits.W)))
+  val r_naccPendingRequestActualSU = coreParams.hasAnyNACCBitmap.option(Reg(Bool()))
+  val r_naccBitmapOnly = coreParams.hasAnyNACCBitmap.option(RegInit(false.B))
+  val r_naccBitmapPPN = coreParams.hasAnyNACCBitmap.option(Reg(UInt(ppnBits.W)))
   val r_naccRootValidationOnly = coreParams.hasNACC.option(RegInit(false.B))
-  val r_naccBitmapResponseStale = coreParams.hasNACC.option(RegInit(false.B))
-  val naccBareTagValid = coreParams.hasNACC.option(RegInit(false.B))
-  val naccBareTagPPN = coreParams.hasNACC.option(Reg(UInt(ppnBits.W)))
-  val naccBareTag = coreParams.hasNACC.option(Reg(UInt(NACCBitmapTag.Width.W)))
+  val r_naccBitmapResponseStale = coreParams.hasAnyNACCBitmap.option(RegInit(false.B))
+  val naccBareTagValid = coreParams.hasAnyNACCBitmap.option(RegInit(false.B))
+  val naccBareTagPPN = coreParams.hasAnyNACCBitmap.option(Reg(UInt(ppnBits.W)))
+  val naccBareTag = coreParams.hasAnyNACCBitmap.option(Reg(UInt(coreParams.naccBitmapTagWidth.W)))
 
   /** privilege mode */
   val priv = io.req.bits.prv
@@ -417,9 +417,9 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
     * @see RV-priv spec 8.2.18 Virtual Supervisor Address Translation and Protection Register (vsatp)
     */
   val vm_enabled = (stage1_en || stage2_en) && priv_uses_vm && !io.req.bits.passthrough
-  val naccBitmapFatal = if (coreParams.hasNACC) io.ptw.naccBitmapFatal.get else false.B
+  val naccBitmapFatal = if (coreParams.hasAnyNACCBitmap) io.ptw.naccBitmapFatal.get else false.B
   val naccPTWAccess = io.naccPTW.getOrElse(false.B) && io.req.bits.passthrough
-  if (coreParams.hasNACC && !instruction) {
+  if (coreParams.hasAnyNACCBitmap && !instruction) {
     when (io.req.valid && io.naccPTW.get) {
       assert(io.req.bits.passthrough, "PTW accesses must be physical")
     }
@@ -441,7 +441,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
     * 这一整类不一致随之消失；同时也不再需要「可信 M-mode 进出前手工置位/清位」
     * 那条外包给软件的不变量。
     */
-  val naccAgentMode = if (coreParams.hasNACC) {
+  val naccAgentMode = if (coreParams.hasAnyNACCBitmap) {
     io.ptw.customCSRs.asStatusValue(
       if (instruction) NACCStatus.InternalCurrentA else NACCStatus.InternalDataA)
   } else false.B
@@ -490,7 +490,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
 
   // share a single physical memory attribute checker (unshare if critical path)
   val refill_ppn = if (usingVM) io.ptw.resp.bits.pte.ppn(ppnBits-1, 0) else 0.U
-  val naccBitmapOnlyResponse = if (coreParams.hasNACC) {
+  val naccBitmapOnlyResponse = if (coreParams.hasAnyNACCBitmap) {
     usingVM.B && io.ptw.resp.valid && io.ptw.resp.bits.naccBitmapOnly.get
   } else {
     false.B
@@ -516,7 +516,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
   } else {
     false.B
   }
-  def inNACCBitmapTargetRange(addr: UInt): Bool = if (coreParams.hasNACC) {
+  def inNACCBitmapTargetRange(addr: UInt): Bool = if (coreParams.hasAnyNACCBitmap) {
     val physicalAddress = addr.padTo(xLen)
     physicalAddress >= io.ptw.customCSRs.naccBitmapTargetStartValue &&
       physicalAddress < io.ptw.customCSRs.naccBitmapTargetEndValue
@@ -524,9 +524,9 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
     false.B
   }
   /** final PA 是否与 packed bitmap backing memory 相交。
-    * backing 大小由 target range 的 4 KiB 页数和每页 2 bit tag 唯一确定。
+    * backing 大小由 target range 的 4 KiB 页数和每页 tag 宽度（2-bit 或 1-bit）唯一确定。
     */
-  def overlapsNACCBitmapStorage(finalPPN: UInt): Bool = if (coreParams.hasNACC) {
+  def overlapsNACCBitmapStorage(finalPPN: UInt): Bool = if (coreParams.hasAnyNACCBitmap) {
     val calcWidth = xLen + 1
     val targetStart = io.ptw.customCSRs.naccBitmapTargetStartValue.padTo(calcWidth)
     val targetEnd = io.ptw.customCSRs.naccBitmapTargetEndValue.padTo(calcWidth)
@@ -534,7 +534,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
       !io.ptw.customCSRs.naccBitmapTargetStartValue(pgIdxBits - 1, 0).orR &&
       !io.ptw.customCSRs.naccBitmapTargetEndValue(pgIdxBits - 1, 0).orR
     val pageCount = (targetEnd - targetStart) >> pgIdxBits
-    val bitmapBytes = (pageCount + 3.U) >> 2
+    val bitmapBytes = if (coreParams.hasNACC1b) (pageCount + 7.U) >> 3 else (pageCount + 3.U) >> 2
     val storageStart = io.ptw.customCSRs.naccBitmapStorageBaseValue.padTo(calcWidth)
     val storageEnd = storageStart +& bitmapBytes
     val accessStart = Cat(finalPPN, io.req.bits.vaddr(pgIdxBits - 1, 0)).padTo(calcWidth + 1)
@@ -547,43 +547,55 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
   }
   val naccPrivilegeAllowed = priv === PRV.M.U || (priv === PRV.S.U && naccAgentMode)
   def naccBitmapTagAllowsRead(tag: UInt, finalPPN: UInt): Bool = {
-    MuxLookup(tag, false.B)(Seq(
-      NACCBitmapTag.Normal.U -> true.B,
-      NACCBitmapTag.RootL0.U -> (priv === PRV.M.U ||
-        (naccAgentMode && priv === PRV.S.U) ||
-        (stage1_en && finalPPN === satp.ppn)),
-      NACCBitmapTag.PrivateData.U -> (priv === PRV.M.U || naccAgentMode),
-      NACCBitmapTag.PrivateCopyPending.U ->
-        (priv === PRV.M.U || (naccAgentMode && priv === PRV.S.U))))
+    if (coreParams.hasNACC1b) {
+      tag === 0.U || priv === PRV.M.U || naccAgentMode
+    } else {
+      MuxLookup(tag, false.B)(Seq(
+        NACCBitmapTag.Normal.U -> true.B,
+        NACCBitmapTag.RootL0.U -> (priv === PRV.M.U ||
+          (naccAgentMode && priv === PRV.S.U) ||
+          (stage1_en && finalPPN === satp.ppn)),
+        NACCBitmapTag.PrivateData.U -> (priv === PRV.M.U || naccAgentMode),
+        NACCBitmapTag.PrivateCopyPending.U ->
+          (priv === PRV.M.U || (naccAgentMode && priv === PRV.S.U))))
+    }
   }
   def naccBitmapTagAllowsWrite(tag: UInt, finalPPN: UInt): Bool = {
-    val offsetWidth = pgIdxBits + 1
-    val accessStart = io.req.bits.vaddr(pgIdxBits - 1, 0).padTo(offsetWidth)
-    val accessBytes = (1.U(offsetWidth.W) << io.req.bits.size)(offsetWidth - 1, 0)
-    val accessEnd = accessStart +& accessBytes
-    val entirelyInKernelHalf = accessStart >= (BigInt(1) << (pgIdxBits - 1)).U &&
-      accessEnd <= (BigInt(1) << pgIdxBits).U
-    MuxLookup(tag, false.B)(Seq(
-      NACCBitmapTag.Normal.U -> true.B,
-      NACCBitmapTag.RootL0.U -> (priv === PRV.M.U ||
-        (naccAgentMode && priv === PRV.S.U) ||
-        (!naccAgentMode && priv === PRV.S.U && stage1_en &&
-          finalPPN === satp.ppn && entirelyInKernelHalf)),
-      NACCBitmapTag.PrivateData.U -> (priv === PRV.M.U || naccAgentMode),
-      NACCBitmapTag.PrivateCopyPending.U ->
-        (priv === PRV.M.U || (naccAgentMode && priv === PRV.S.U))))
+    if (coreParams.hasNACC1b) {
+      tag === 0.U || priv === PRV.M.U || naccAgentMode
+    } else {
+      val offsetWidth = pgIdxBits + 1
+      val accessStart = io.req.bits.vaddr(pgIdxBits - 1, 0).padTo(offsetWidth)
+      val accessBytes = (1.U(offsetWidth.W) << io.req.bits.size)(offsetWidth - 1, 0)
+      val accessEnd = accessStart +& accessBytes
+      val entirelyInKernelHalf = accessStart >= (BigInt(1) << (pgIdxBits - 1)).U &&
+        accessEnd <= (BigInt(1) << pgIdxBits).U
+      MuxLookup(tag, false.B)(Seq(
+        NACCBitmapTag.Normal.U -> true.B,
+        NACCBitmapTag.RootL0.U -> (priv === PRV.M.U ||
+          (naccAgentMode && priv === PRV.S.U) ||
+          (!naccAgentMode && priv === PRV.S.U && stage1_en &&
+            finalPPN === satp.ppn && entirelyInKernelHalf)),
+        NACCBitmapTag.PrivateData.U -> (priv === PRV.M.U || naccAgentMode),
+        NACCBitmapTag.PrivateCopyPending.U ->
+          (priv === PRV.M.U || (naccAgentMode && priv === PRV.S.U))))
+    }
   }
   def naccBitmapTagAllowsExecute(tag: UInt): Bool = {
-    MuxLookup(tag, false.B)(Seq(
-      NACCBitmapTag.Normal.U -> true.B,
-      NACCBitmapTag.RootL0.U -> (priv === PRV.M.U),
-      NACCBitmapTag.PrivateData.U -> (priv === PRV.M.U || naccAgentMode),
-      NACCBitmapTag.PrivateCopyPending.U -> (priv === PRV.M.U)))
+    if (coreParams.hasNACC1b) {
+      tag === 0.U || priv === PRV.M.U || naccAgentMode
+    } else {
+      MuxLookup(tag, false.B)(Seq(
+        NACCBitmapTag.Normal.U -> true.B,
+        NACCBitmapTag.RootL0.U -> (priv === PRV.M.U),
+        NACCBitmapTag.PrivateData.U -> (priv === PRV.M.U || naccAgentMode),
+        NACCBitmapTag.PrivateCopyPending.U -> (priv === PRV.M.U)))
+    }
   }
   // Bare最终physical PFN与TLBResp.paddr使用同一截断宽度，不能携带virtual高位。
   val naccBarePPN = mpu_ppn(ppnBits-1, 0)
   val naccBarePageAddress = naccBarePPN << pgIdxBits
-  val naccBareBitmapLookupRequired = if (coreParams.hasNACC) {
+  val naccBareBitmapLookupRequired = if (coreParams.hasAnyNACCBitmap) {
     val cpuPhysical = if (instruction) !stage1_en && !io.req.bits.passthrough
       else !vm_enabled && !naccPTWAccess
     priv_uses_vm && cpuPhysical &&
@@ -591,18 +603,18 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
   } else {
     false.B
   }
-  val naccBareTagHit = if (coreParams.hasNACC) {
+  val naccBareTagHit = if (coreParams.hasAnyNACCBitmap) {
     naccBareTagValid.get && naccBareTagPPN.get === naccBarePPN
   } else {
     false.B
   }
-  val naccBareTagExecuteAllowed = if (coreParams.hasNACC && instruction) {
+  val naccBareTagExecuteAllowed = if (coreParams.hasAnyNACCBitmap && instruction) {
     naccBareTagHit && naccBitmapTagAllowsExecute(naccBareTag.get)
   } else {
     true.B
   }
   val naccBareBitmapMiss = naccBareBitmapLookupRequired && !naccBareTagHit && !naccBitmapFatalApplies
-  val mpu_priv = if (coreParams.hasNACC) {
+  val mpu_priv = if (coreParams.hasAnyNACCBitmap) {
     // Refill permission仍按S-effective检查；physical passthrough使用request自带的effective privilege。
     Mux[UInt](usingVM.B && do_refill, PRV.S.U, Cat(io.ptw.status.debug, priv))
   } else {
@@ -671,7 +683,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
     when (special_entry.nonEmpty.B && !io.ptw.resp.bits.homogeneous) {
       special_entry.foreach { e =>
         e.insert(r_refill_tag, refill_v, io.ptw.resp.bits.level, newEntry, r_refill_a.getOrElse(false.B))
-        if (coreParams.hasNACC) {
+        if (coreParams.hasAnyNACCBitmap) {
           when (invalidate_refill) { e.invalidate() }
         }
       }
@@ -736,6 +748,14 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
         (!overlapsNACCBitmapStorage(tlbEntry.ppn(vpn, entry)) || bitmapStorageAccessAllowed)
     }
     Cat(Fill(nPhysicalEntries, physicalAccessAllowed), entryAccessAllowed.asUInt)
+  } else if (coreParams.hasNACC1b) {
+    val bitmapStorageAccessAllowed = !instruction.B && priv === PRV.M.U
+    val physicalAccessAllowed = naccPTWAccess ||
+      (!overlapsNACCBitmapStorage(mpu_ppn) || bitmapStorageAccessAllowed)
+    val entryAccessAllowed = (normal_entries zip ordinary_entries).map { case (entry, tlbEntry) =>
+      !overlapsNACCBitmapStorage(tlbEntry.ppn(vpn, entry)) || bitmapStorageAccessAllowed
+    }
+    Cat(Fill(nPhysicalEntries, physicalAccessAllowed), entryAccessAllowed.asUInt)
   } else {
     Fill(nPhysicalEntries + normal_entries.size, true.B)
   }
@@ -752,31 +772,31 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
       stage1_en && satp.ppn === cfg(47, 4) && !io.req.bits.vaddr(vaddrBits - 1) &&
       start >= base && accessEnd <= end
   } else false.B
-  val nacc_tag_read_array = if (coreParams.hasNACC) {
+  val nacc_tag_read_array = if (coreParams.hasAnyNACCBitmap) {
     val physicalTagAllowed = !naccBareBitmapLookupRequired || !naccBareTagHit ||
       naccBitmapTagAllowsRead(naccBareTag.get, naccBarePPN)
     val entryAllowed = (entries zip all_entries).map { case (entry, tlbEntry) =>
       naccBitmapTagAllowsRead(entry.naccBitmapTag.get, tlbEntry.ppn(vpn, entry)) ||
-        (entry.naccBitmapTag.get === NACCBitmapTag.PrivateData.U && naccGrantSpanMatch &&
+        (coreParams.hasNACC.B && entry.naccBitmapTag.get === NACCBitmapTag.PrivateData.U && naccGrantSpanMatch &&
           io.ptw.customCSRs.asGrantConfigValue(1))
     }
     Cat(physicalTagAllowed, entryAllowed.asUInt)
   } else {
     Fill(nPhysicalEntries + normal_entries.size, true.B)
   }
-  val nacc_tag_write_array = if (coreParams.hasNACC) {
+  val nacc_tag_write_array = if (coreParams.hasAnyNACCBitmap) {
     val physicalTagAllowed = !naccBareBitmapLookupRequired || !naccBareTagHit ||
       naccBitmapTagAllowsWrite(naccBareTag.get, naccBarePPN)
     val entryAllowed = (entries zip all_entries).map { case (entry, tlbEntry) =>
       naccBitmapTagAllowsWrite(entry.naccBitmapTag.get, tlbEntry.ppn(vpn, entry)) ||
-        (entry.naccBitmapTag.get === NACCBitmapTag.PrivateData.U && naccGrantSpanMatch &&
+        (coreParams.hasNACC.B && entry.naccBitmapTag.get === NACCBitmapTag.PrivateData.U && naccGrantSpanMatch &&
           io.ptw.customCSRs.asGrantConfigValue(2))
     }
     Cat(physicalTagAllowed, entryAllowed.asUInt)
   } else {
     Fill(nPhysicalEntries + normal_entries.size, true.B)
   }
-  val nacc_execute_array = if (coreParams.hasNACC && instruction) {
+  val nacc_execute_array = if (coreParams.hasAnyNACCBitmap && instruction) {
     // bit ordering与hits一致：ordinary最低，optional special其上，Bare/physical最高。
     // A missing tag stalls through naccBareBitmapMiss; it is not an execute denial.
     val physicalExecuteAllowed = !naccBareBitmapLookupRequired || !naccBareTagHit || naccBareTagExecuteAllowed
@@ -808,7 +828,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
 
   // vaddr misaligned: vaddr[1:0]=b00
   val misaligned = (io.req.bits.vaddr & (UIntToOH(io.req.bits.size) - 1.U)).orR
-  val naccDataMisaligned = (coreParams.hasNACC && !instruction).B && misaligned
+  val naccDataMisaligned = (coreParams.hasAnyNACCBitmap && !instruction).B && misaligned
   def badVA(guestPA: Boolean): Bool = {
     val additionalPgLevels = (if (guestPA) io.ptw.hgatp else satp).additionalPgLevels
     val extraBits = if (guestPA) hypervisorExtraAddrBits else 0
@@ -859,11 +879,11 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
   val cmd_write = isWrite(io.req.bits.cmd)
   val cmd_write_perms = cmd_write ||
     io.req.bits.cmd.isOneOf(M_FLUSH_ALL, M_WOK) // not a write, but needs write permissions
-  val naccTagReadDenied = coreParams.hasNACC.B && !bad_va && cmd_read &&
+  val naccTagReadDenied = coreParams.hasAnyNACCBitmap.B && !bad_va && cmd_read &&
     ((~nacc_tag_read_array) & hits).orR
-  val naccTagWriteDenied = coreParams.hasNACC.B && !bad_va && cmd_write_perms &&
+  val naccTagWriteDenied = coreParams.hasAnyNACCBitmap.B && !bad_va && cmd_write_perms &&
     ((~nacc_tag_write_array) & hits).orR
-  val naccExecutePolicyDenied = coreParams.hasNACC.B && instruction.B && !bad_va && !bad_gpa &&
+  val naccExecutePolicyDenied = coreParams.hasAnyNACCBitmap.B && instruction.B && !bad_va && !bad_gpa &&
     ((~nacc_execute_array) & hits).orR
   val naccTagPolicyDenied = naccTagReadDenied || naccTagWriteDenied || naccExecutePolicyDenied
 
@@ -942,7 +962,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
   io.resp.miss := Mux(naccBitmapFatalApplies || naccAccessPolicyDenied || naccTagPolicyDenied, false.B,
     ptwTranslationResponse || naccBitmapOnlyResponse || vsatp_mode_mismatch || tlb_miss ||
       naccBareBitmapMiss || naccRootValidationMiss || multipleHits)
-  if (coreParams.hasNACC && !instruction) {
+  if (coreParams.hasAnyNACCBitmap && !instruction) {
     // The shared MPU is checking the refill address in this cycle. Retry the
     // current request before using its physical permission or Bare-tag result.
     when (do_refill || naccBitmapOnlyResponse) { io.resp.miss := true.B }
@@ -970,7 +990,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
     Cat(page, offset)
   }
 
-  val naccPendingPTWBlocked = if (coreParams.hasNACC) {
+  val naccPendingPTWBlocked = if (coreParams.hasAnyNACCBitmap) {
     naccBitmapFatal && r_naccPendingRequestActualSU.get && state === s_request
   } else {
     false.B
@@ -993,7 +1013,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
     }
 
     val sfence = io.sfence.valid
-    if (coreParams.hasNACC) {
+    if (coreParams.hasAnyNACCBitmap) {
       when (io.ptw.req.fire && io.ptw.req.bits.valid && r_naccBitmapOnly.get) {
         r_naccBitmapResponseStale.get := false.B
       }
