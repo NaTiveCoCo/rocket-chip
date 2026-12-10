@@ -1,3 +1,6 @@
+> **NACRE Fork Note**: This repository is a NACRE-extended fork of Rocket Chip implementing the shared hidden-`A` CSRFile, 2-bit/1-bit PFN bitmap PTW, CS-PTW role verification, `I/O Grant Window`, and Rocket-NACRE RTL for [NaTiveCoCo/nacc_boom](https://github.com/NaTiveCoCo/nacc_boom).
+> See **[NACRE.md](./NACRE.md)** for the full CSR/tag summary, 16 modified files, and diff commands.
+
 Rocket Chip Generator :rocket: ![Build Status](https://github.com/chipsalliance/rocket-chip/workflows/Continuous%20Integration/badge.svg?branch=master)
 =====================
 
