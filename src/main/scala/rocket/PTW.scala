@@ -336,6 +336,9 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
   // M-Bitmap (hasNACC1b): verify each A=0 page-table page against the 1-bit bitmap before reading PTEs.
   val r_nacc1bPtpCheck = coreParams.hasNACC1b.option(RegInit(false.B))
   val r_nacc1bPtpChecked = coreParams.hasNACC1b.option(RegInit(false.B))
+  // Separate page-table role checks from final-data bitmap lookups.
+  val r_naccPtCheck = coreParams.hasNACC.option(RegInit(false.B))
+  val r_naccPtLevelVerified = coreParams.hasNACC.option(RegInit(false.B))
   val naccRootTagCacheValid = coreParams.hasNACC.option(RegInit(false.B))
   val naccRootTagCachePPN = coreParams.hasNACC.option(Reg(UInt(ppnBits.W)))
   val naccRootTagCache = coreParams.hasNACC.option(Reg(UInt(NACCBitmapTag.Width.W)))
@@ -766,8 +769,21 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     false.B
   }
 
-  io.mem.req.valid := ((state === s_req && !nacc1bPtpGate) || state === s_dummy1) ||
-    (naccBitmapReq && naccBitmapAddressValid)
+  val naccPtPPN = (pte_addr >> pgIdxBits).padTo(ppnBits)
+  val naccNeedPtCheck = if (coreParams.hasNACC) {
+    val aligned2m = Cat(naccPtPPN(ppnBits-1, 9), 0.U(9.W))
+    val rootHit = count === 0.U && naccRootTagCacheValid.get &&
+      naccRootTagCachePPN.get === naccPtPPN &&
+      (naccRootTagCache.get === NACCBitmapTag.Normal.U ||
+        naccRootTagCache.get === NACCBitmapTag.RootL0.U)
+    !pte_cache_hit && !r_naccPtLevelVerified.get &&
+      inNACCBitmapTargetRange(naccPtPPN << pgIdxBits) &&
+      !rootHit && !naccSummaryHit(aligned2m, 1)
+  } else false.B
+
+  io.mem.req.valid := (((state === s_req && !nacc1bPtpGate && !naccNeedPtCheck) || state === s_dummy1) ||
+    (naccBitmapReq && naccBitmapAddressValid)) &&
+    !(coreParams.hasNACC.B && naccBitmapFatal.getOrElse(false.B))
   io.mem.req.bits.phys := true.B
   io.mem.req.bits.cmd  := M_XRD
   io.mem.req.bits.size := Mux(naccBitmapReq, 0.U, log2Ceil(xLen/8).U)
@@ -948,6 +964,8 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
         resp_fragmented_superpage := false.B
         r_naccBitmapTag.foreach(_ := 0.U)
         r_naccBitmapPPN.foreach(_ := arb.io.out.bits.bits.naccBitmapPPN.get)
+        r_naccPtCheck.foreach(_ := false.B)
+        r_naccPtLevelVerified.foreach(_ := false.B)
         r_nacc1bPtpCheck.foreach(_ := false.B)
         r_nacc1bPtpChecked.foreach(_ := false.B)
         r_hgatp := io.dpath.hgatp
@@ -992,6 +1010,14 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
         count := count + 1.U
         pte_hit := true.B
         r_nacc1bPtpChecked.foreach(_ := false.B)
+        r_naccPtLevelVerified.foreach(_ := false.B)
+      }.elsewhen (naccNeedPtCheck && (l2_s1_valid || (l2_hit && l2_error))) {
+        // Let the L2 lookup settle before reusing the bitmap request states.
+        next_state := s_req
+      }.elsewhen (naccNeedPtCheck && !l2_hit) {
+        r_naccPtCheck.foreach(_ := true.B)
+        r_naccBitmapPPN.foreach(_ := naccPtPPN)
+        next_state := s_nacc_bitmap_req
       }.elsewhen (nacc1bPtpGate && (l2_s1_valid || (l2_hit && l2_error))) {
         // Hold in s_req until pipelined L2TLB lookup settles so an L2 hit never races s_nacc_bitmap_req.
         next_state := s_req
@@ -1005,6 +1031,14 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
         next_state := s_nacc_bitmap_req
       }.otherwise {
         next_state := Mux(io.mem.req.ready, s_wait1, s_req)
+      }
+      if (coreParams.hasNACC) {
+        when (naccBitmapFatal.get) {
+          resp_ae_ptw := true.B
+          l2_refill := false.B
+          next_state := s_ready
+          resp_valid(r_req_dest) := true.B
+        }
       }
       when(resp_gf) {
         next_state := s_ready
@@ -1051,7 +1085,7 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
   if (coreParams.hasAnyNACCBitmap) {
     switch (state) {
       is (s_nacc_bitmap_req) {
-        when (!naccBitmapAddressValid) {
+        when (!naccBitmapAddressValid || (coreParams.hasNACC.B && naccBitmapFatal.getOrElse(false.B))) {
           // 配置或派生地址非法时不进入memory pipeline，并进入不可恢复的fatal路径。
           naccBitmapFatalEvent.foreach(_ := true.B)
         }.otherwise {
@@ -1121,6 +1155,7 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
       when (do_both_stages && !stage2) { do_switch := true.B }
       count := count + 1.U
       r_nacc1bPtpChecked.foreach(_ := false.B)
+      r_naccPtLevelVerified.foreach(_ := false.B)
     }.otherwise {
       val gf = (stage2 && !stage2_final && !pte.ur()) ||
         (Mux(count === (pgLevels - 1).U, pte.leaf(), pte.v) && pte.reserved_for_future === 0.U && invalid_gpa)
@@ -1186,18 +1221,43 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
         resp_valid(r_req_dest) := true.B
       }
     } else {
-      r_naccBitmapTag.foreach(_ := shiftedTag(coreParams.naccBitmapTagWidth-1, 0))
-      when (r_req.naccRootValidationOnly.getOrElse(false.B) &&
-        !invalidated && !io.dpath.sfence.valid && !naccBitmapFatal.getOrElse(false.B)) {
-        naccRootTagCacheValid.foreach(_ := true.B)
-        naccRootTagCachePPN.foreach(_ := r_naccBitmapPPN.get)
-        naccRootTagCache.foreach(_ := shiftedTag(NACCBitmapTag.Width-1, 0))
+      when (r_naccPtCheck.getOrElse(false.B)) {
+        val tag = shiftedTag(NACCBitmapTag.Width-1, 0)
+        val ptTagOk = tag === NACCBitmapTag.Normal.U ||
+          (count === 0.U && tag === NACCBitmapTag.RootL0.U)
+        r_naccPtCheck.foreach(_ := false.B)
+        l2_refill := false.B
+        resp_valid.foreach(_ := false.B)
+        when (ptTagOk && !naccBitmapFatal.getOrElse(false.B)) {
+          r_naccPtLevelVerified.foreach(_ := true.B)
+          when (count === 0.U && !invalidated && !io.dpath.sfence.valid) {
+            naccRootTagCacheValid.foreach(_ := true.B)
+            naccRootTagCachePPN.foreach(_ := r_naccBitmapPPN.get)
+            naccRootTagCache.foreach(_ := tag)
+          }
+          next_state := s_req
+        }.otherwise {
+          resp_ae_ptw := true.B
+          resp_valid(r_req_dest) := true.B
+          next_state := s_ready
+        }
+      }.otherwise {
+        r_naccBitmapTag.foreach(_ := shiftedTag(coreParams.naccBitmapTagWidth-1, 0))
+        when (r_req.naccRootValidationOnly.getOrElse(false.B) &&
+          !invalidated && !io.dpath.sfence.valid && !naccBitmapFatal.getOrElse(false.B)) {
+          naccRootTagCacheValid.foreach(_ := true.B)
+          naccRootTagCachePPN.foreach(_ := r_naccBitmapPPN.get)
+          naccRootTagCache.foreach(_ := shiftedTag(NACCBitmapTag.Width-1, 0))
+        }
+        // The sidecar frag bit preserves selective-fence semantics on L2 hits.
+        l2_refill := !r_req.naccBitmapOnly.getOrElse(false.B) && count === (pgLevels-1).U &&
+          !r_req.need_gpa && !r_req.vstage1 && !r_req.stage2 && !naccBitmapFatal.getOrElse(false.B)
+        next_state := s_ready
+        resp_valid(r_req_dest) := true.B
+        // A fence can clear an in-flight role-check marker. Drain that stale
+        // response without allowing it to schedule a translation refill.
+        when (invalidated || io.dpath.sfence.valid) { l2_refill := false.B }
       }
-      // The sidecar frag bit preserves selective-fence semantics on L2 hits.
-      l2_refill := !r_req.naccBitmapOnly.getOrElse(false.B) && count === (pgLevels-1).U &&
-        !r_req.need_gpa && !r_req.vstage1 && !r_req.stage2 && !naccBitmapFatal.getOrElse(false.B)
-      next_state := s_ready
-      resp_valid(r_req_dest) := true.B
     }
   }
   when (io.mem.s2_nack) {
@@ -1209,7 +1269,12 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
     when (naccBitmapFatalEvent.get) {
       naccBitmapFatal.get := true.B
       r_nacc1bPtpCheck.foreach(_ := false.B)
-      resp_ae_final := true.B
+      r_naccPtCheck.foreach(_ := false.B)
+      when (r_naccPtCheck.getOrElse(false.B)) {
+        resp_ae_ptw := true.B
+      }.otherwise {
+        resp_ae_final := true.B
+      }
       l2_refill := false.B
       next_state := s_ready
       resp_valid(r_req_dest) := true.B
@@ -1218,6 +1283,14 @@ class PTW(n: Int)(implicit edge: TLEdgeOut, p: Parameters) extends CoreModule()(
       when (io.dpath.sfence.valid) {
         naccRootTagCacheValid.get := false.B
       }
+    }
+  }
+
+  if (coreParams.hasNACC) {
+    // Reset priority must dominate a bitmap response coincident with SFENCE.
+    when (arb.io.out.fire || io.dpath.sfence.valid || state === s_ready) {
+      r_naccPtCheck.get := false.B
+      r_naccPtLevelVerified.get := false.B
     }
   }
 

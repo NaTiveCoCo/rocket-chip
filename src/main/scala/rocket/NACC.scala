@@ -130,7 +130,7 @@ object NACCBitmapTag {
   /** 半分的根页表：Linux S 只可写当前根页的内核半（Sv39 顶层 entry 256..511）；
     * AS 可读写整张根页并管理对应软件对象，M 保留可信兜底权限。 */
   val RootL0 = 1
-  /** Agent 私有，通常用于下级页表页、私有数据与 AS 软件保存的机密执行上下文。 */
+  /** Agent-private data and saved AS context; CS-PTW rejects this tag for PTPs. */
   val PrivateData = 2
   /** 仅用于 COW 的 pending 状态；不是通用创建、回收或迁移生命周期。 */
   val PrivateCopyPending = 3

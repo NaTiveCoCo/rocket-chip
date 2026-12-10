@@ -740,9 +740,11 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
   val hx_array = Cat(true.B, entries.map(_.hx).asUInt | stage2_bypass)
   val nacc_access_array = if (coreParams.hasNACC) {
     val bitmapStorageAccessAllowed = !instruction.B && naccPrivilegeAllowed
-    val physicalAccessAllowed = naccPTWAccess ||
-      ((!inNACCAgentRegion(mpu_physaddr) || naccPrivilegeAllowed) &&
-        (!overlapsNACCBitmapStorage(mpu_ppn) || bitmapStorageAccessAllowed))
+    // A PTW S-mode read is not an AS explicit access, even when the requester is AU.
+    val ptwPhysicalAllowed = priv === PRV.M.U
+    val physicalAccessAllowed =
+      (!inNACCAgentRegion(mpu_physaddr) || Mux(naccPTWAccess, ptwPhysicalAllowed, naccPrivilegeAllowed)) &&
+      (!overlapsNACCBitmapStorage(mpu_ppn) || Mux(naccPTWAccess, ptwPhysicalAllowed, bitmapStorageAccessAllowed))
     val entryAccessAllowed = (normal_entries zip ordinary_entries).map { case (entry, tlbEntry) =>
       (!entry.inNACCAgentRegion.get || naccPrivilegeAllowed) &&
         (!overlapsNACCBitmapStorage(tlbEntry.ppn(vpn, entry)) || bitmapStorageAccessAllowed)
