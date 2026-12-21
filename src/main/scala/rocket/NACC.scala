@@ -132,6 +132,9 @@ object NACCBitmapTag {
   val RootL0 = 1
   /** Agent-private data and saved AS context; CS-PTW rejects this tag for PTPs. */
   val PrivateData = 2
-  /** 仅用于 COW 的 pending 状态；不是通用创建、回收或迁移生命周期。 */
-  val PrivateCopyPending = 3
+  /** Hardware-enforced immutable read-only shared page (e.g., container image text/rodata).
+    * Read and execute are allowed for all modes subject to PTE/PMP; all non-M writes
+    * (store, AMO, SC, MPRV S/U/AS/AU, and I/O Grant Window) are hardware-denied.
+    * CS-PTW rejects this tag at all page-table levels. */
+  val ImmutableRO = 3
 }

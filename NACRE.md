@@ -12,7 +12,7 @@
 - **改动规模**：共 **16 个文件**（`+1,457 / -92` 原始行），其中新增 `src/main/scala/rocket/NACC.scala`（`+137` 行），核心改造集中在 `PTW.scala`、`TLB.scala` 与 `CSR.scala`。
 - **核心硬件特性**：
   1. **AS/AU 特权域与 hidden `A` 状态位**（`NACC.scala`、`CSR.scala`）：新增对软件不可读写的 hidden `A` 世界选择位（`AS = (A=1, priv=S)`，`AU = (A=1, priv=U)`）；通过 `asstatus`（`0x7c2`）按模式施加读写掩码管理 `MPA`/`SPA`/`ASPA`/`ASPP`/`ASPIE`/`ASIE`；提供独立 `ASRET` 指令、`AS_ECALL`（cause `24`）、`SRET(SPA=1)` 强制经由 `astvec` 进入可信入口，以及 `MPRV=1` 下按 `MPP+MPA` 生效的显式访存语义。
-  2. **4 KiB 2-bit 物理页位图与 2 MiB Summary 加速**（`PTW.scala`、`TLB.scala`）：维护 4 态 PFN 标签（`Normal=0`、`RootL0=1`、`PrivateData=2`、`PrivateCopyPending=3`）与 `bitmapSummary`（`0x7d5`）快速过滤；支持 `ROOT_L0` 半表写保护（Linux `S` 仅可写内核半 Sv39 顶层项 `256..511`）及 2 MiB / 1 GiB 大页重叠 target 时的 4 KiB 碎片页表处理。
+  2. **4 KiB 2-bit 物理页位图与 2 MiB Summary 加速**（`PTW.scala`、`TLB.scala`）：维护 4 态 PFN 标签（`Normal=0`、`RootL0=1`、`PrivateData=2`、`ImmutableRO=3`，后者为硬件强制全局禁写、支持共享读/执行的只读镜像页）与 `bitmapSummary`（`0x7d5`）快速过滤；支持 `ROOT_L0` 半表写保护（Linux `S` 仅可写内核半 Sv39 顶层项 `256..511`）及 2 MiB / 1 GiB 大页重叠 target 时的 4 KiB 碎片页表处理。
   3. **`A`-Provenance TLB 隔离与 Raw-Tag 缓存**（`TLB.scala`、`PTW.scala`）：TLB 表项缓存原始 2-bit raw tag 并标记 `A` provenance，命中时按实时状态重算权限，在世界切换进入 `AS` 时无需冗余 `SFENCE.VMA`。
   4. **字节级单向 `I/O Grant Window`**（`NACC.scala`、`CSR.scala`、`TLB.scala`）：新增 AS/M 独占 CSR `asgrantbase`（`0x5c7`）、`asgrantend`（`0x5c8`）、`asgrantcfg`（`0x5c9`），支持 `S` 域单次 syscall 期间零拷贝直达指定字节范围，并在 `SRET` 返回 `AS` 时由硬件自动清空。
   5. **CS-PTW 页表角色校验**（`PTW.scala`、`TLB.scala`）：硬件 PTW 在多级页表走查时校验每一级页表页的物理页位图角色（根页表仅接受 `Normal`/`RootL0`，下级页表仅接受 `Normal`，拒绝 `PrivateData`），并将受保护区旁路严格限定为 `priv=M`。

@@ -556,8 +556,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
           (naccAgentMode && priv === PRV.S.U) ||
           (stage1_en && finalPPN === satp.ppn)),
         NACCBitmapTag.PrivateData.U -> (priv === PRV.M.U || naccAgentMode),
-        NACCBitmapTag.PrivateCopyPending.U ->
-          (priv === PRV.M.U || (naccAgentMode && priv === PRV.S.U))))
+        NACCBitmapTag.ImmutableRO.U -> true.B))
     }
   }
   def naccBitmapTagAllowsWrite(tag: UInt, finalPPN: UInt): Bool = {
@@ -577,8 +576,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
           (!naccAgentMode && priv === PRV.S.U && stage1_en &&
             finalPPN === satp.ppn && entirelyInKernelHalf)),
         NACCBitmapTag.PrivateData.U -> (priv === PRV.M.U || naccAgentMode),
-        NACCBitmapTag.PrivateCopyPending.U ->
-          (priv === PRV.M.U || (naccAgentMode && priv === PRV.S.U))))
+        NACCBitmapTag.ImmutableRO.U -> (priv === PRV.M.U)))
     }
   }
   def naccBitmapTagAllowsExecute(tag: UInt): Bool = {
@@ -589,7 +587,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
         NACCBitmapTag.Normal.U -> true.B,
         NACCBitmapTag.RootL0.U -> (priv === PRV.M.U),
         NACCBitmapTag.PrivateData.U -> (priv === PRV.M.U || naccAgentMode),
-        NACCBitmapTag.PrivateCopyPending.U -> (priv === PRV.M.U)))
+        NACCBitmapTag.ImmutableRO.U -> true.B))
     }
   }
   // Bare最终physical PFN与TLBResp.paddr使用同一截断宽度，不能携带virtual高位。
@@ -881,14 +879,13 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
   val cmd_write = isWrite(io.req.bits.cmd)
   val cmd_write_perms = cmd_write ||
     io.req.bits.cmd.isOneOf(M_FLUSH_ALL, M_WOK) // not a write, but needs write permissions
-  val naccTagReadDenied = coreParams.hasAnyNACCBitmap.B && !bad_va && cmd_read &&
-    ((~nacc_tag_read_array) & hits).orR
-  val naccTagWriteDenied = coreParams.hasAnyNACCBitmap.B && !bad_va && cmd_write_perms &&
-    ((~nacc_tag_write_array) & hits).orR
-  val naccExecutePolicyDenied = coreParams.hasAnyNACCBitmap.B && instruction.B && !bad_va && !bad_gpa &&
-    ((~nacc_execute_array) & hits).orR
-  val naccTagPolicyDenied = naccTagReadDenied || naccTagWriteDenied || naccExecutePolicyDenied
-
+  val naccImmutableROArray = if (coreParams.hasNACC) {
+    val physicalIsRO = naccBareBitmapLookupRequired && naccBareTagHit &&
+      naccBareTag.get === NACCBitmapTag.ImmutableRO.U
+    Cat(physicalIsRO, entries.map(e => e.naccBitmapTag.get === NACCBitmapTag.ImmutableRO.U).asUInt)
+  } else {
+    0.U((nPhysicalEntries + normal_entries.size).W)
+  }
   val lrscAllowed = Mux((usingDataScratchpad || usingAtomicsOnlyForIO).B, 0.U, c_array)
   val ae_array =
     Mux(misaligned, eff_array, 0.U) |
@@ -909,6 +906,16 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
   val pf_ld_array = Mux(cmd_read, ((~Mux(cmd_readx, x_array, r_array) & ~ptw_ae_array) | ptw_pf_array) & ~ptw_gf_array, 0.U)
   val pf_st_array = Mux(cmd_write_perms, ((~w_array & ~ptw_ae_array) | ptw_pf_array) & ~ptw_gf_array, 0.U)
   val pf_inst_array = ((~x_array & ~ptw_ae_array) | ptw_pf_array) & ~ptw_gf_array
+  val naccTagReadDenied = coreParams.hasAnyNACCBitmap.B && !bad_va && cmd_read &&
+    ((~nacc_tag_read_array) & hits).orR
+  // For non-M writes to IMMUTABLE_RO, preserve the standard Store Page Fault
+  // when PTE write/A/D checks fail (pf_st_array). Raise a Store/AMO Access Fault
+  // once those checks pass or in Bare mode.
+  val naccTagWriteDenied = coreParams.hasAnyNACCBitmap.B && !bad_va && cmd_write_perms &&
+    ((~nacc_tag_write_array) & ~(naccImmutableROArray & pf_st_array) & hits).orR
+  val naccExecutePolicyDenied = coreParams.hasAnyNACCBitmap.B && instruction.B && !bad_va && !bad_gpa &&
+    ((~nacc_execute_array) & hits).orR
+  val naccTagPolicyDenied = naccTagReadDenied || naccTagWriteDenied || naccExecutePolicyDenied
   val gf_ld_array = Mux(priv_v && cmd_read, (~Mux(cmd_readx, hx_array, hr_array) & ~ptw_ae_array) | ptw_gf_array, 0.U)
   val gf_st_array = Mux(priv_v && cmd_write_perms, (~hw_array & ~ptw_ae_array) | ptw_gf_array, 0.U)
   val gf_inst_array = Mux(priv_v, (~hx_array & ~ptw_ae_array) | ptw_gf_array, 0.U)
