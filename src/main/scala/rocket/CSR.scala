@@ -1140,8 +1140,12 @@ class CSRFile(
   assert(PopCount(insn_ret :: insn_call :: insn_break :: io.exception :: Nil) <= 1.U,
     "these conditions must be mutually exclusive")
 
+  // RISC-V Priv Spec §3.3.3: WFI must wake on any locally-enabled pending interrupt,
+  // ignoring global MIE/SIE (and ASIE for A-world delegated sources).
+  val wfi_wakeup = pending_interrupts.orR ||
+    (if (coreParams.hasNACC) reg_nacc_a && (read_mip & naccAIDeleg & naccASIESources).orR else false.B)
   when (insn_wfi && !io.singleStep && !reg_debug) { reg_wfi := true.B }
-  when (anyInterrupt || io.interrupts.debug || exception) { reg_wfi := false.B }
+  when (wfi_wakeup || io.interrupts.debug || exception) { reg_wfi := false.B }
   io.interrupts.nmi.map(nmi => when (nmi.rnmi) { reg_wfi := false.B } )
 
   when (io.retire(0) || exception) { reg_singleStepped := true.B }
